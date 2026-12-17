@@ -17,7 +17,7 @@ import { BPS, BarsState, type Account, type Batch, type Bar, type Fill, type Hel
 import type { Tape } from './tape.ts';
 
 export interface DecideFn {
-  (state: BarsState): OrderInput[];
+  (state: BarsState, fills: readonly Fill[]): OrderInput[];
 }
 
 export interface ReplayResult {
@@ -163,7 +163,7 @@ export function replay(tape: Tape, decide: DecideFn, feeBps = 10): ReplayResult 
     };
     const batch: Batch = { type: 'batch', seq: k, t: tape.times[k]!, bars: hour, fills, account };
     state.applyBatch(batch);
-    const orders = state.toOrders(decide(state));
+    const orders = state.toOrders(decide(state, fills));
     state.recordOrders(orders);
     if (k === tape.bars.length - 1) { rejected += orders.length; break; }
 

@@ -76,23 +76,50 @@ export function reverse(tape: Tape): Tape {
 }
 
 /**
- * Drift: every price multiplied by exp(perHour * k) at hour k (o at k - 1/2 of the way), a steady
- * trend laid over the real hourly noise. A sustained sell-off (perHour < 0) is what the market gate
- * exists for, and the dev tape has none; a steady rally (perHour > 0) checks it stays out of the way.
+ * Reshape: lay a synthetic log-price path g(symbol, x) over the real hourly noise. Hour k's close
+ * is multiplied by exp(g(symbol, k + 1)) and its open by exp(g(symbol, k + 1/2)); h and l take the
+ * larger and smaller factor. Depths are kept, so costs stay the recorded ones.
+ */
+export function reshape(tape: Tape, label: string, g: (symbol: string, x: number) => number): Tape {
+  const SCALE = 1_000_000_000n;
+  const f = (sym: string, x: number): bigint => BigInt(Math.round(Math.exp(g(sym, x)) * 1e9));
+  const m = (p: string, x: bigint): string => {
+    const v = (BigInt(p) * x) / SCALE;
+    return (v > 0n ? v : 1n).toString();
+  };
+  const bars = tape.bars.map((hour, k) =>
+    hour.map((b): Bar => {
+      const fc = f(b.symbol, k + 1);
+      const fo = f(b.symbol, k + 0.5);
+      return { ...b, o: m(b.o, fo), c: m(b.c, fc), h: m(b.h, fc > fo ? fc : fo), l: m(b.l, fc < fo ? fc : fo) };
+    }),
+  );
+  return { ...tape, label: `${tape.label}:${label}`, bars };
+}
+
+/**
+ * Drift: a steady trend of perHour (log) on every asset. A sustained sell-off (perHour < 0) is what
+ * the market gate exists for, and the dev tape has none; a steady rally checks it stays out of the way.
  */
 export function drift(tape: Tape, perHour: number): Tape {
-  const SCALE = 1_000_000_000n;
-  const f = (k: number): bigint => BigInt(Math.round(Math.exp(perHour * k) * 1e9));
-  const bars = tape.bars.map((hour, k) => {
-    const fc = f(k + 1);
-    const fo = f(k + 0.5);
-    const m = (p: string, x: bigint): string => {
-      const v = (BigInt(p) * x) / SCALE;
-      return (v > 0n ? v : 1n).toString();
-    };
-    return hour.map((b): Bar => ({ ...b, o: m(b.o, fo), c: m(b.c, fc), h: m(b.h, fc > fo ? fc : fo), l: m(b.l, fc < fo ? fc : fo) }));
-  });
-  return { ...tape, label: `${tape.label}:drift${perHour > 0 ? '+' : ''}${(perHour * 100).toFixed(2)}%/h`, bars };
+  return reshape(tape, `drift${perHour > 0 ? '+' : ''}${(perHour * 100).toFixed(2)}%/h`, (_s, x) => perHour * x);
+}
+
+/** V-reversal: every asset falls perHour for the first half of the window, then recovers it all. */
+export function vReversal(tape: Tape, perHour: number): Tape {
+  const half = tape.bars.length / 2;
+  return reshape(tape, `V${(perHour * 100).toFixed(2)}%/h`, (_s, x) => -perHour * (x <= half ? x : 2 * half - x));
+}
+
+/** Narrow trend: only the named assets drift perHour (a narrow rally, or sell-off when < 0); the rest keep their recorded path. */
+export function narrowRally(tape: Tape, symbols: readonly string[], perHour: number): Tape {
+  const set = new Set(symbols);
+  return reshape(tape, `narrow(${symbols.join('+')})${perHour > 0 ? '+' : ''}${(perHour * 100).toFixed(2)}%/h`, (s, x) => (set.has(s) ? perHour * x : 0));
+}
+
+/** Crash: every asset drops `size` (log) linearly over `over` hours from hour `at`, and stays down. */
+export function crash(tape: Tape, at: number, size: number, over: number): Tape {
+  return reshape(tape, `crash${(size * 100).toFixed(0)}%@${at}`, (_s, x) => -size * Math.max(0, Math.min(1, (x - at) / over)));
 }
 
 /** Drop a symbol's bar at the given hours (the gap rule allows up to 2% missing per asset). */

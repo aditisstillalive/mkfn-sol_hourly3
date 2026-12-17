@@ -1,10 +1,12 @@
 // Allocator: the regime read and the drawdown guard's scale become a target weight per symbol.
 //
 // The neutral book is buy-and-hold's: an equal slice of every priced symbol, fully invested. The
-// regime only ever takes risk away from it (the market gate scales the whole book, the asset gates
-// drop single names), and, when `redistribute` > 0, hands part of a dropped name's slice to the
-// names still trending, never past the per-asset ceiling. So in a rally the book is buy-and-hold,
-// and the edge comes from stepping aside when the trend breaks.
+// regime only ever takes risk away from it (the market gate or ramp scales the whole book, the
+// asset gates drop single names), and, when `redistribute` > 0, hands part of a dropped name's
+// slice to the names still trending, never past the per-asset ceiling (the lower of the config's
+// and 100 bps under hello.caps.max_weight_bps). A cross-sectional tilt reshapes the kept book
+// without changing its gross. So in a rally the book is buy-and-hold's, and the edge comes from
+// stepping aside when the trend breaks.
 
 import type { StrategyConfig } from './config.ts';
 import type { RegimeRead } from './regime.ts';
@@ -16,15 +18,37 @@ export interface Allocation {
   gross: number;
   /** Why the book is where it is (diagnostics). */
   mode: 'neutral' | 'risk-off' | 'guarded' | 'flat';
+  /** True while the market or the drawdown guard is cutting exposure: sells then skip the band. */
+  reducing: boolean;
 }
 
-export function allocate(read: RegimeRead, priced: readonly string[], ddScale: number, cfg: StrategyConfig): Allocation {
+/** The harness caps the allocator honours (hello.caps). */
+export interface BookCaps {
+  max_weight_bps: number;
+  max_open_positions: number;
+}
+
+/** The market's exposure multiplier: the hysteresis gate, or the graded ramp over z. */
+export function marketExposure(read: RegimeRead, cfg: StrategyConfig): number {
+  if (cfg.marketRamp === 0) return read.marketOn ? 1 : cfg.riskOffExposure;
+  const z = read.marketZ;
+  if (z >= cfg.marketRampHi) return 1;
+  if (z <= cfg.marketRampLo) return cfg.marketFloor;
+  const t = (cfg.marketRampHi - z) / (cfg.marketRampHi - cfg.marketRampLo);
+  return 1 - t * (1 - cfg.marketFloor);
+}
+
+export function allocate(read: RegimeRead, pricedAll: readonly string[], ddScale: number, cfg: StrategyConfig, caps: BookCaps): Allocation {
   const weights = new Map<string, number>();
+  // At most max_open_positions names, in universe order (as buy-and-hold picks them).
+  const priced = pricedAll.slice(0, Math.max(0, caps.max_open_positions));
   const n = priced.length;
-  if (n === 0) return { weights, gross: 0, mode: 'flat' };
-  const ceiling = cfg.weightCeilBps / 10_000;
+  if (n === 0) return { weights, gross: 0, mode: 'flat', reducing: ddScale < 1 };
+  // 100 bps under the harness cap: the cap is checked at the decision close on the whole book.
+  const ceiling = Math.max(0, Math.min(cfg.weightCeilBps, caps.max_weight_bps - 100)) / 10_000;
   const slice = Math.min(1 / n, ceiling);
-  const exposure = (read.marketOn ? 1 : cfg.riskOffExposure) * ddScale;
+  const market = marketExposure(read, cfg);
+  const exposure = market * ddScale;
   const pricedSet = new Set(priced);
 
   const kept: string[] = [];
@@ -66,17 +90,18 @@ export function allocate(read: RegimeRead, priced: readonly string[], ddScale: n
 
   let gross = 0;
   for (const w of weights.values()) gross += w;
-  const mode = gross === 0 ? 'flat' : !read.marketOn ? 'risk-off' : ddScale < 1 ? 'guarded' : 'neutral';
-  return { weights, gross, mode };
+  const mode = gross === 0 ? 'flat' : market < 1 ? 'risk-off' : ddScale < 1 ? 'guarded' : 'neutral';
+  return { weights, gross, mode, reducing: market < 1 || ddScale < 1 };
 }
 
 /**
- * Multipliers (mean 1 over the kept names) that lean against each name's lookback return relative
- * to the kept names' mean, in cross-sectional standard deviations, clipped. Null when the tilt is
- * off, the lookback is not filled yet, or the names moved together (no dispersion to lean on).
+ * Multipliers (mean 1 over the kept names) from each name's lookback return relative to the kept
+ * names' mean, in cross-sectional standard deviations, clipped: tiltStrength > 0 leans against it
+ * (contrarian), < 0 with it (momentum). Null when the tilt is off, the lookback is not filled yet,
+ * or the names moved together (no dispersion to read).
  */
 export function relativeTilt(read: RegimeRead, kept: readonly string[], cfg: StrategyConfig): Map<string, number> | null {
-  if (cfg.tiltStrength <= 0 || kept.length < 2) return null;
+  if (cfg.tiltStrength === 0 || kept.length < 2) return null;
   const rets = new Map(read.assets.map((a) => [a.symbol, a.lookbackRet]));
   const xs = kept.map((s) => rets.get(s));
   if (xs.some((x) => x === null || x === undefined)) return null;

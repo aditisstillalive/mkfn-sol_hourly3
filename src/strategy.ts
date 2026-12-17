@@ -6,10 +6,12 @@
 //          -> planOrders (bigint orders the harness accepts as written)
 //
 // The window opens cold (no warm-up bars), so the first decision has one close per symbol and no
-// trend to read: the strategy opens buy-and-hold's book, split into pieces so the guardrail's
-// minimum trade count is met on the first fill, and lets the gates take risk off as the trend forms.
+// trend to read: the strategy opens buy-and-hold's book, split into pieces until the guardrail's
+// minimum trade count has filled, and lets the gates take risk off as the trend forms.
+//
+// `fills` must be passed each batch (main.ts does): the trade count comes from them.
 
-import type { BarsState, OrderInput } from '../vendor/makefun-bars.ts';
+import type { BarsState, Fill, OrderInput } from '../vendor/makefun-bars.ts';
 import { allocate, type Allocation } from './allocator.ts';
 import type { StrategyConfig } from './config.ts';
 import { planOrders } from './execution.ts';
@@ -31,7 +33,8 @@ export class RegimeTrendStrategy {
   #book: RegimeBook | null = null;
   #guard: DrawdownGuard;
   #lastBarT = new Map<string, number>();
-  #ordersSent = 0;
+  /** The bot's own filled orders so far (the guardrail's trade count; flatten closes never reach the bot). */
+  #filled = 0;
   onTrace: ((t: DecisionTrace) => void) | null = null;
 
   constructor(cfg: StrategyConfig) {
@@ -39,7 +42,9 @@ export class RegimeTrendStrategy {
     this.#guard = new DrawdownGuard(cfg);
   }
 
-  decide(state: BarsState): OrderInput[] {
+  /** The orders decided on this batch. `fills` are the batch's fills (the previous batch's orders). */
+  decide(state: BarsState, fills: readonly Fill[] = []): OrderInput[] {
+    for (const f of fills) if (f.status === 'filled') this.#filled++;
     const symbols = state.hello.symbols.map((s) => s.symbol);
     this.#book ??= new RegimeBook(symbols, this.#cfg);
 
@@ -57,12 +62,12 @@ export class RegimeTrendStrategy {
     const equity = Number(state.equity);
     const ddScale = this.#guard.update(equity);
     const priced = symbols.filter((s) => state.close(s) !== null);
-    const allocation = allocate(read, priced, ddScale, this.#cfg);
+    const allocation = allocate(read, priced, ddScale, this.#cfg, state.hello.caps);
 
-    // Split the opening buys so the guardrail's trade count is met at the first fill.
-    const split = this.#ordersSent === 0 ? this.#cfg.openingSplit : 1;
-    const orders = state.warmingUp ? [] : planOrders(state, allocation.weights, this.#cfg, { split });
-    this.#ordersSent += orders.length;
+    // Split buys until the guardrail's trade count has filled (refused orders do not count), so a
+    // refused opening is split again on the next try.
+    const split = this.#filled < this.#cfg.minTrades ? this.#cfg.openingSplit : 1;
+    const orders = state.warmingUp ? [] : planOrders(state, allocation.weights, this.#cfg, { split, reducing: allocation.reducing });
 
     this.onTrace?.({ seq: state.seq, read, ddScale, drawdown: this.#guard.drawdown(equity), allocation, orders });
     return orders;

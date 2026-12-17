@@ -1,42 +1,61 @@
 // Walk-forward report: the strategy against buy-and-hold on every 72-bar window of a fixed split.
 //
-// The split was fixed before any tuning (RESEARCH.md):
-//   tune     windows starting at bars 0, 8, 16, 24 of the dev tape, their mirrors (a rally of the
-//            same shape), and each with a steady -/+0.25%/h drift laid over it (a sustained
-//            sell-off and rally, which the dev tape lacks), so a parameter that only helps one way
-//            shows up as a loss the other way;
-//   holdout  windows starting at 40, 48, 56, 64, their mirrors, reversals and drifted copies, and a
-//            gap-injected copy: scored once per revision, never swept.
+// The split (revision 3, fixed before that round's sweep; RESEARCH.md): the two 72-bar windows of
+// the 136-bar dev tape that overlap least, each run through the same set of regimes.
+//   tune     bars 0..71   (A)
+//   holdout  bars 64..135 (B): scored once per revision, never swept.
+// Regimes laid over each base's real hourly noise (tools/tape.ts), so every window is a plausible
+// final window and the set covers what the dev tape lacks:
+//   raw, mirror (the same path as a rally), reverse, drift -/+0.25%/h (a sustained sell-off and
+//   rally), V (-0.4%/h for 36h, then all of it back), inverted V (a rally that gives it all back),
+//   narrow rally (two names +0.6%/h, the rest as recorded; different names per split), narrow
+//   sell-off (two names -0.6%/h), crash (-12% over 4h from hour 20, no recovery); the holdout also
+//   gets a gap-injected copy.
+//   rolling  the raw 72-bar windows starting every 8 bars (overlapping; a report, never a criterion).
 // The final window is 72 forward bars with no warm-up, so every window here is 72 bars, cold.
 //
-//   node tools/walkforward.ts [--split tune|holdout|all] [--cfg key=value ...] [--trace] [--json]
+//   node tools/walkforward.ts [--split tune|holdout|all|rolling] [--cfg key=value ...] [--json]
 
 import { DEFAULT_CONFIG, withConfig, type StrategyConfig } from '../src/config.ts';
 import { RegimeTrendStrategy } from '../src/strategy.ts';
 import { buyAndHold, replay, type ReplayResult } from './replay.ts';
-import { cut, drift, loadDevTape, mirror, reverse, withGaps, type Tape } from './tape.ts';
+import { crash, cut, drift, loadDevTape, mirror, narrowRally, reverse, vReversal, withGaps, type Tape } from './tape.ts';
 
 export const WINDOW = 72;
-export const TUNE_STARTS = [0, 8, 16, 24];
-export const HOLDOUT_STARTS = [40, 48, 56, 64];
+export const TUNE_START = 0;
+export const HOLDOUT_START = 64;
 /** The stress trend laid over real noise: 0.25%/h is about 16% over a 72-bar window. */
 export const DRIFT = 0.0025;
+export type Split = 'tune' | 'holdout' | 'all' | 'rolling';
 
-export function windowsOf(split: 'tune' | 'holdout' | 'all', dev: Tape = loadDevTape()): Tape[] {
-  const out: Tape[] = [];
-  if (split !== 'holdout') {
-    for (const s of TUNE_STARTS) {
-      const w = cut(dev, s, WINDOW, `tune@${s}`);
-      out.push(w, mirror(w), drift(w, -DRIFT), drift(w, DRIFT));
-    }
+function regimes(w: Tape, narrow: readonly string[], sinking: readonly string[]): Tape[] {
+  return [
+    w,
+    mirror(w),
+    reverse(w),
+    drift(w, -DRIFT),
+    drift(w, DRIFT),
+    vReversal(w, 0.004),
+    vReversal(w, -0.004),
+    narrowRally(w, narrow, 0.006),
+    narrowRally(w, sinking, -0.006),
+    crash(w, 20, 0.12, 4),
+  ];
+}
+
+export function windowsOf(split: Split, dev: Tape = loadDevTape()): Tape[] {
+  if (split === 'rolling') {
+    const out: Tape[] = [];
+    for (let s = 0; s + WINDOW <= dev.bars.length; s += 8) out.push(cut(dev, s, WINDOW, `roll@${s}`));
+    return out;
   }
+  const out: Tape[] = [];
+  if (split !== 'holdout') out.push(...regimes(cut(dev, TUNE_START, WINDOW, 'A'), ['FARTCOIN', 'WIF'], ['SOL', 'WETH']));
   if (split !== 'tune') {
-    for (const s of HOLDOUT_STARTS) {
-      const w = cut(dev, s, WINDOW, `hold@${s}`);
-      out.push(w, mirror(w), reverse(w), drift(w, -DRIFT), drift(mirror(w), DRIFT));
-    }
+    const b = cut(dev, HOLDOUT_START, WINDOW, 'B');
+    out.push(...regimes(b, ['POPCAT', 'RAY'], ['JITOSOL', 'FARTCOIN']));
     // Two missing SOL hours (the 2% gap rule's worst case on 72 bars is one) and a missing RAY hour.
-    out.push(withGaps(withGaps(cut(dev, 64, WINDOW, 'hold@64'), 'SOL', [10, 40]), 'RAY', [55]));
+    out.push(withGaps(withGaps(b, 'SOL', [10, 40]), 'RAY', [55]));
   }
   return out;
 }
@@ -52,7 +71,7 @@ export function evaluate(windows: readonly Tape[], cfg: StrategyConfig, feeBps =
   return windows.map((w) => {
     const bh = replay(w, buyAndHold(), feeBps);
     const st = new RegimeTrendStrategy(cfg);
-    const me = replay(w, (s) => st.decide(s), feeBps);
+    const me = replay(w, (s, f) => st.decide(s, f), feeBps);
     return { label: w.label, bh, me, margin: me.netPnl - bh.netPnl };
   });
 }
@@ -90,7 +109,7 @@ function fmt(x: bigint): string {
 
 if (import.meta.main) {
   const argv = process.argv.slice(2);
-  const split = (argv.includes('--split') ? argv[argv.indexOf('--split') + 1] : 'all') as 'tune' | 'holdout' | 'all';
+  const split = (argv.includes('--split') ? argv[argv.indexOf('--split') + 1] : 'all') as Split;
   const cfg = parseCfg(argv);
   const rows = evaluate(windowsOf(split), cfg);
   if (argv.includes('--json')) {

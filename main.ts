@@ -4,10 +4,10 @@
 // stdin/stdout (vendor/makefun-bars.ts, the kit's SDK, owns the wire). Each hourly batch goes to
 // RegimeTrendStrategy (src/strategy.ts):
 //   - it opens buy-and-hold's equal book on the first batch (the window starts cold), split in pieces
-//     so the guardrail's 8 trades are met by the first fill;
-//   - a slow, volatility-normalized market gate steps the whole book to cash in a sustained sell-off;
-//   - a mild relative-value tilt leans against 24h cross-sectional moves inside the book;
-//   - a drawdown guard keeps the account far inside the 25% guardrail.
+//     until the guardrail's 8 trades have filled (counted from this batch's fills);
+//   - a slow, volatility-normalized market regime cuts the whole book in a sustained sell-off;
+//   - a mild cross-sectional tilt reshapes the book inside the hello's caps;
+//   - a drawdown guard ramps exposure down and latches flat far inside the 25% guardrail.
 // Parameters and their walk-forward evidence: src/config.ts, RESEARCH.md.
 //
 // Determinism: no clock, environment or randomness is read, so the grader's two runs match byte for
@@ -22,9 +22,9 @@ let faults = 0;
 let sent = 0;
 
 await runBars({
-  onBatch(state): OrderInput[] {
+  onBatch(state, batch): OrderInput[] {
     try {
-      const orders = strategy.decide(state);
+      const orders = strategy.decide(state, batch.fills);
       sent += orders.length;
       return orders;
     } catch (err) {

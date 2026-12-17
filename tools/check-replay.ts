@@ -10,9 +10,9 @@ import { DEFAULT_KIT, loadDevTape } from './tape.ts';
 // grade-local --driver process on the kit's dev window (net_pnl_quote_units).
 const GRADER = {
   buyAndHold: -869_338_396n,
-  // The current DEFAULT_CONFIG as grade-local scored it (revision 2); re-pin with --pin <grader value>
-  // when the strategy changes. Pass 1 (commit 336060d) scored -402002041.
-  strategy: BigInt(process.argv.includes('--pin') ? process.argv[process.argv.indexOf('--pin') + 1]! : '-860459706'),
+  // The current DEFAULT_CONFIG as grade-local scored it (revision 3); re-pin with --pin <grader value>
+  // when the strategy changes. Pass 1 (336060d) scored -402002041, revision 2 (067e7f0) -860459706.
+  strategy: BigInt(process.argv.includes('--pin') ? process.argv[process.argv.indexOf('--pin') + 1]! : '-862089229'),
 };
 const TOLERANCE = 2_000_000n; // 2 USDC on 10,000: truncation order in pooled fills
 
@@ -20,7 +20,7 @@ const kitArg = process.argv.indexOf('--kit');
 const tape = loadDevTape(kitArg > 0 ? process.argv[kitArg + 1] : DEFAULT_KIT);
 const bh = replay(tape, buyAndHold());
 const st = new RegimeTrendStrategy(DEFAULT_CONFIG);
-const mine = replay(tape, (s) => st.decide(s));
+const mine = replay(tape, (s, f) => st.decide(s, f));
 
 let ok = true;
 for (const [name, got, want] of [['buy-and-hold', bh.netPnl, GRADER.buyAndHold], ['strategy', mine.netPnl, GRADER.strategy]] as const) {

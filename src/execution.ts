@@ -6,9 +6,10 @@
 //   - a sell needs qty <= the held qty, and a partial sell >= min notional in value;
 //   - at most caps.max_orders_per_bar orders, past which every order is rejected.
 // So the planner sizes every order to pass those checks as written, trades a symbol only when its
-// target moved past the rebalance band (fees and impact make small trims a pure loss), sends
-// risk-reducing sells before buys, and caps each fill's distance from the close (max_slippage_bps)
-// wider on sells, so an exit is never refused when it matters.
+// target moved past the rebalance band (fees and impact make small trims a pure loss; the band is
+// relative to the position, so it scales with the slice, and risk-cutting sells skip it), sends
+// sells before buys, and caps each fill's distance from the close (max_slippage_bps) wide on
+// sells and entries, so neither an exit nor the opening is refused when it matters.
 
 import { BPS, type BarsState, type OrderInput } from '../vendor/makefun-bars.ts';
 import type { StrategyConfig } from './config.ts';
@@ -16,6 +17,16 @@ import type { StrategyConfig } from './config.ts';
 export interface PlanOptions {
   /** Pieces per buy (the opening split), 1 for an ordinary rebalance. */
   split: number;
+  /** The allocator is cutting risk (market off or ramped, drawdown guard on): sells skip the band. */
+  reducing: boolean;
+}
+
+/** The band a symbol's target must move past: min(bandBps of equity, bandRelative x max(target, held)). */
+export function bandFor(equity: bigint, target: bigint, held: bigint, cfg: StrategyConfig): bigint {
+  const absolute = (equity * BigInt(cfg.bandBps)) / BPS;
+  const base = target > held ? target : held;
+  const relative = (base * BigInt(Math.round(cfg.bandRelative * 10_000))) / BPS;
+  return absolute < relative ? absolute : relative;
 }
 
 interface Leg {
@@ -37,7 +48,6 @@ export function planOrders(state: BarsState, weights: ReadonlyMap<string, number
   const { caps, fees } = state.hello;
   const equity = state.equity;
   const minNotional = BigInt(fees.min_notional_quote_units);
-  const band = (equity * BigInt(cfg.bandBps)) / BPS;
   const capQuote = (BigInt(caps.max_weight_bps) * equity) / BPS;
 
   const legs: Leg[] = [];
@@ -50,6 +60,8 @@ export function planOrders(state: BarsState, weights: ReadonlyMap<string, number
     const delta = target - held;
     const exiting = target === 0n && qty > 0n;
     const entering = held === 0n && target >= minNotional;
+    // While risk is being cut a sell only needs to clear the minimum notional, not the band.
+    const band = opt.reducing && delta < 0n ? minNotional : bandFor(equity, target, held, cfg);
     if (!exiting && !entering && (delta < 0n ? -delta : delta) <= band) continue;
     legs.push({ symbol, delta, target, held, qty });
   }
@@ -81,16 +93,18 @@ export function planOrders(state: BarsState, weights: ReadonlyMap<string, number
     if (amount > room) amount = room;
     if (amount > cashLeft) amount = cashLeft;
     if (amount < minNotional) continue;
+    // An entry (from zero: the opening or a re-entry) takes the wide price protection.
+    const maxSlip = l.held === 0n ? cfg.entrySlippageBps : cfg.buySlippageBps;
     const pieces = BigInt(Math.max(1, opt.split));
     const piece = amount / pieces;
     if (piece < minNotional || orders.length + Number(pieces) > limit) {
       if (orders.length >= limit) break;
-      orders.push({ side: 'buy', symbol: l.symbol, notional_quote_units: amount, max_slippage_bps: cfg.buySlippageBps });
+      orders.push({ side: 'buy', symbol: l.symbol, notional_quote_units: amount, max_slippage_bps: maxSlip });
     } else {
       // The last piece takes the remainder, so the pieces add up to the amount exactly.
       for (let i = 0n; i < pieces; i++) {
         const n = i === pieces - 1n ? amount - piece * (pieces - 1n) : piece;
-        orders.push({ side: 'buy', symbol: l.symbol, notional_quote_units: n, max_slippage_bps: cfg.buySlippageBps });
+        orders.push({ side: 'buy', symbol: l.symbol, notional_quote_units: n, max_slippage_bps: maxSlip });
       }
     }
     cashLeft -= amount;
