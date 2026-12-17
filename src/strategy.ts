@@ -1,0 +1,70 @@
+// RegimeTrendStrategy: the bot's decision per hourly batch.
+//
+//   closes -> RegimeBook (market gate on the equal-weight basket, a trend gate per asset)
+//   equity -> DrawdownGuard (exposure scale)
+//   both   -> allocate (target weights; buy-and-hold's equal book when the trend is up)
+//          -> planOrders (bigint orders the harness accepts as written)
+//
+// The window opens cold (no warm-up bars), so the first decision has one close per symbol and no
+// trend to read: the strategy opens buy-and-hold's book, split into pieces so the guardrail's
+// minimum trade count is met on the first fill, and lets the gates take risk off as the trend forms.
+
+import type { BarsState, OrderInput } from '../vendor/makefun-bars.ts';
+import { allocate, type Allocation } from './allocator.ts';
+import type { StrategyConfig } from './config.ts';
+import { planOrders } from './execution.ts';
+import { RegimeBook, type RegimeRead } from './regime.ts';
+import { DrawdownGuard } from './risk.ts';
+
+/** One decision as the research tools see it. */
+export interface DecisionTrace {
+  seq: number;
+  read: RegimeRead;
+  ddScale: number;
+  drawdown: number;
+  allocation: Allocation;
+  orders: OrderInput[];
+}
+
+export class RegimeTrendStrategy {
+  readonly #cfg: StrategyConfig;
+  #book: RegimeBook | null = null;
+  #guard: DrawdownGuard;
+  #lastBarT = new Map<string, number>();
+  #ordersSent = 0;
+  onTrace: ((t: DecisionTrace) => void) | null = null;
+
+  constructor(cfg: StrategyConfig) {
+    this.#cfg = cfg;
+    this.#guard = new DrawdownGuard(cfg);
+  }
+
+  decide(state: BarsState): OrderInput[] {
+    const symbols = state.hello.symbols.map((s) => s.symbol);
+    this.#book ??= new RegimeBook(symbols, this.#cfg);
+
+    // Only bars new this hour feed the trend: a symbol with no bar this batch keeps its last close.
+    const logCloses = new Map<string, number>();
+    for (const s of symbols) {
+      const bar = state.latest.get(s);
+      if (bar === undefined || this.#lastBarT.get(s) === bar.t) continue;
+      this.#lastBarT.set(s, bar.t);
+      const c = Number(bar.c);
+      if (c > 0) logCloses.set(s, Math.log(c));
+    }
+    const read = this.#book.update(logCloses);
+
+    const equity = Number(state.equity);
+    const ddScale = this.#guard.update(equity);
+    const priced = symbols.filter((s) => state.close(s) !== null);
+    const allocation = allocate(read, priced, ddScale, this.#cfg);
+
+    // Split the opening buys so the guardrail's trade count is met at the first fill.
+    const split = this.#ordersSent === 0 ? this.#cfg.openingSplit : 1;
+    const orders = state.warmingUp ? [] : planOrders(state, allocation.weights, this.#cfg, { split });
+    this.#ordersSent += orders.length;
+
+    this.onTrace?.({ seq: state.seq, read, ddScale, drawdown: this.#guard.drawdown(equity), allocation, orders });
+    return orders;
+  }
+}
