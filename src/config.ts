@@ -24,6 +24,13 @@ export interface StrategyConfig {
   /** Share of a dropped asset's slice handed to the assets still in trend (0 = keep it in cash). */
   redistribute: number;
 
+  /** Relative-value tilt: lookback (bars) of the cross-sectional return it leans against, and its
+   *  strength (0 = equal book; 1 = a laggard 1.5 cross-sectional sd below the mean gets twice its slice). */
+  tiltLookback: number;
+  tiltStrength: number;
+  /** Clip on the cross-sectional score (in sd) before it sizes the tilt. */
+  tiltClip: number;
+
   /** Drawdown guard on the account: scale exposure down past softDrawdown, go flat past hardDrawdown. */
   softDrawdown: number;
   hardDrawdown: number;
@@ -41,27 +48,33 @@ export interface StrategyConfig {
   openingSplit: number;
 }
 
+// Revision 2 (RESEARCH.md): chosen from the flat region of the tune sweep (slow 48, off gap 1.5-2
+// all kept a worst-window margin of 0), not its single best cell.
 export const DEFAULT_CONFIG: StrategyConfig = {
   fastSpan: 6,
-  slowSpan: 24,
+  slowSpan: 48,
   volSpan: 24,
   volFloor: 0.003,
   volSeed: 0.008,
 
-  marketOffGap: 1.0,
+  marketOffGap: 1.5,
   marketOnGap: 0.5,
   riskOffExposure: 0.0,
 
-  assetOffGap: 1.5,
+  assetOffGap: 2.5,
   assetOnGap: 0.5,
   redistribute: 0.0,
 
-  softDrawdown: 0.1,
-  hardDrawdown: 0.16,
-  softScale: 0.5,
+  tiltLookback: 24,
+  tiltStrength: 0.5,
+  tiltClip: 1.5,
+
+  softDrawdown: 0.14,
+  hardDrawdown: 0.21,
+  softScale: 0.6,
 
   weightCeilBps: 2400,
-  bandBps: 500,
+  bandBps: 800,
   buySlippageBps: 300,
   sellSlippageBps: 1500,
   openingSplit: 2,

@@ -14,6 +14,8 @@ export interface AssetRead {
   vol: number;
   inTrend: boolean;
   bars: number;
+  /** Log return over the last tiltLookback closes (null until that many exist). */
+  lookbackRet: number | null;
 }
 
 export interface RegimeRead {
@@ -35,11 +37,16 @@ export class RegimeBook {
   readonly #trackers = new Map<string, TrendTracker>();
   readonly #gates = new Map<string, HysteresisGate>();
   readonly #lastLog = new Map<string, number>();
+  /** Each symbol's log close per hour folded in (its last close carried over a gap). */
+  readonly #history = new Map<string, number[]>();
+  readonly #lookback: number;
   #basketLog = 0;
   #bars = 0;
 
   constructor(symbols: readonly string[], cfg: StrategyConfig) {
     this.#symbols = [...symbols];
+    this.#lookback = cfg.tiltLookback;
+    for (const s of symbols) this.#history.set(s, []);
     this.#market = new TrendTracker(cfg);
     this.#marketGate = new HysteresisGate(cfg.marketOffGap, cfg.marketOnGap, true);
     for (const s of symbols) {
@@ -66,13 +73,20 @@ export class RegimeBook {
     if (n > 0) this.#basketLog += sum / n;
     if (this.#bars === 0 || n > 0) this.#market.update(this.#basketLog);
     this.#bars++;
+    for (const s of this.#symbols) {
+      const last = this.#lastLog.get(s);
+      if (last !== undefined) this.#history.get(s)!.push(last);
+    }
 
     const marketZ = this.#market.z;
     const marketOn = this.#marketGate.step(marketZ);
+    const L = this.#lookback;
     const assets = this.#symbols.map((symbol): AssetRead => {
       const t = this.#trackers.get(symbol)!;
       const inTrend = t.bars === 0 ? true : this.#gates.get(symbol)!.step(t.z);
-      return { symbol, z: t.z, vol: t.vol, inTrend, bars: t.bars };
+      const h = this.#history.get(symbol)!;
+      const lookbackRet = L > 0 && h.length > L ? h[h.length - 1]! - h[h.length - 1 - L]! : null;
+      return { symbol, z: t.z, vol: t.vol, inTrend, bars: t.bars, lookbackRet };
     });
     return { bars: this.#bars, marketZ, marketVol: this.#market.vol, marketOn, basketLog: this.#basketLog, assets };
   }

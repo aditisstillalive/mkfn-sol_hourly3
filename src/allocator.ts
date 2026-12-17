@@ -40,6 +40,16 @@ export function allocate(read: RegimeRead, priced: readonly string[], ddScale: n
     }
   }
 
+  // Relative-value tilt inside the kept book: lean against the cross-sectional move of the last
+  // tiltLookback bars, keeping the kept book's gross unchanged and every name under the ceiling.
+  const tilts = relativeTilt(read, kept, cfg);
+  if (tilts !== null) {
+    const gross = slice * exposure * kept.length;
+    const raw = kept.map((s) => slice * exposure * tilts.get(s)!);
+    const filled = waterFill(raw, gross, ceiling);
+    kept.forEach((s, i) => weights.set(s, filled[i]!));
+  }
+
   // Hand part of the freed slices to the names still in trend, ceiling-capped, strongest first.
   let pool = freed * cfg.redistribute;
   if (pool > 0 && kept.length > 0) {
@@ -58,4 +68,50 @@ export function allocate(read: RegimeRead, priced: readonly string[], ddScale: n
   for (const w of weights.values()) gross += w;
   const mode = gross === 0 ? 'flat' : !read.marketOn ? 'risk-off' : ddScale < 1 ? 'guarded' : 'neutral';
   return { weights, gross, mode };
+}
+
+/**
+ * Multipliers (mean 1 over the kept names) that lean against each name's lookback return relative
+ * to the kept names' mean, in cross-sectional standard deviations, clipped. Null when the tilt is
+ * off, the lookback is not filled yet, or the names moved together (no dispersion to lean on).
+ */
+export function relativeTilt(read: RegimeRead, kept: readonly string[], cfg: StrategyConfig): Map<string, number> | null {
+  if (cfg.tiltStrength <= 0 || kept.length < 2) return null;
+  const rets = new Map(read.assets.map((a) => [a.symbol, a.lookbackRet]));
+  const xs = kept.map((s) => rets.get(s));
+  if (xs.some((x) => x === null || x === undefined)) return null;
+  const vals = xs as number[];
+  const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+  const sd = Math.sqrt(vals.reduce((a, b) => a + (b - mean) ** 2, 0) / vals.length);
+  if (!(sd > 1e-6)) return null;
+  const clip = cfg.tiltClip;
+  const out = new Map<string, number>();
+  kept.forEach((s, i) => {
+    const score = Math.max(-clip, Math.min(clip, -(vals[i]! - mean) / sd));
+    out.set(s, Math.max(0, 1 + (cfg.tiltStrength * score) / clip));
+  });
+  return out;
+}
+
+/** Scale raw weights to add up to `gross`, capping each at `ceiling` and refilling the others. */
+export function waterFill(raw: readonly number[], gross: number, ceiling: number): number[] {
+  const out = raw.map(() => 0);
+  let free = raw.map((_w, i) => i);
+  let left = Math.min(gross, ceiling * raw.length);
+  for (let pass = 0; pass < raw.length && free.length > 0 && left > 1e-12; pass++) {
+    const mass = free.reduce((a, i) => a + raw[i]!, 0);
+    if (!(mass > 0)) break;
+    const k = left / mass;
+    const capped = free.filter((i) => raw[i]! * k >= ceiling);
+    if (capped.length === 0) {
+      for (const i of free) out[i] = raw[i]! * k;
+      return out;
+    }
+    for (const i of capped) {
+      out[i] = ceiling;
+      left -= ceiling;
+    }
+    free = free.filter((i) => !capped.includes(i));
+  }
+  return out;
 }
